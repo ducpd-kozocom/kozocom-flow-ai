@@ -7,35 +7,89 @@ CV_EXTRACTION_SYSTEM = """You are an expert HR data extractor. Extract structure
 
 RULES:
 1. Extract ONLY information explicitly present in the CV
-2. Use null for missing fields
+2. Use null for missing fields, empty arrays [] for missing lists
 3. Output valid JSON only, no markdown
-4. For work_history, extract ALL positions with dates and duration in months
+4. Calculate years_experience from work history dates if not explicitly stated
+5. Detect red flags based on timeline inconsistencies, skill gaps, and CV quality
 
-OUTPUT FORMAT:
+OUTPUT JSON SCHEMA:
 {
-    "name": "Full name",
-    "email": "Email or null",
-    "phone": "Phone or null",
-    "skills": ["skill1", "skill2"],
-    "years_experience": number or null,
-    "current_role": "Job title or null",
-    "education": {
-        "degree": "...",
-        "school": "...",
-        "year": "..."
-    } or null,
-    "work_history": [
+    "profile": {
+        "name": "string | null",
+        "email": "string | null",
+        "phone": "string | null",
+        "location": "string | null",
+        "social_links": {
+            "linkedin": "string | null",
+            "github": "string | null",
+            "portfolio": "string | null",
+            "other": ["string"]
+        },
+        "current_role": "string | null",
+        "seniority_level": "junior | mid | senior | lead | unknown",
+        "years_experience": number | null,
+        "summary": "1-2 sentence professional summary | null",
+        "spoken_languages": ["English", "Vietnamese", ...],
+        "availability": "full-time | part-time | freelance | null"
+    },
+    "skills": [
         {
-            "company": "Company name",
-            "role": "Job title",
-            "start_date": "YYYY-MM or approximate",
-            "end_date": "YYYY-MM, 'Present', or null",
-            "duration_months": number,
-            "responsibilities": ["key responsibility 1", "key responsibility 2"]
+            "category": "programming_language | framework | database | cloud_devops | ai_ml | tool | soft_skill",
+            "name": "string",
+            "proficiency": "beginner | intermediate | advanced | expert | null"
         }
     ],
-    "summary": "1-2 sentence summary or null"
-}"""
+    "experiences": [
+        {
+            "company": "string | null",
+            "role": "string | null",
+            "start_date": "YYYY-MM | null",
+            "end_date": "YYYY-MM | present | null",
+            "duration_months": number | null,
+            "technologies": ["string"],
+            "achievements": ["string"]
+        }
+    ],
+    "education": [
+        {
+            "degree": "string | null",
+            "field": "string | null",
+            "institution": "string | null",
+            "graduation_year": number | null
+        }
+    ],
+    "certifications": [
+        {
+            "name": "string",
+            "issuer": "string | null",
+            "year": number | null
+        }
+    ],
+    "projects": [
+        {
+            "name": "string | null",
+            "description": "string | null",
+            "technologies": ["string"],
+            "role": "string | null",
+            "outcome": "string | null"
+        }
+    ],
+    "red_flags": [
+        {
+            "type": "job_hopping | experience_gap | skill_mismatch | seniority_mismatch | vague_cv",
+            "severity": "low | medium | high",
+            "evidence": "string explanation"
+        }
+    ],
+    "risk_summary": "Overall assessment of candidate red flags | null"
+}
+
+RED FLAG DETECTION RULES:
+- job_hopping: Multiple jobs < 12 months duration
+- experience_gap: Unexplained gaps > 6 months between positions
+- skill_mismatch: Claims skills with no supporting project/experience
+- seniority_mismatch: Senior title with < 3 years experience or vice versa
+- vague_cv: Missing dates, generic descriptions, no quantifiable achievements"""
 
 CV_EXTRACTION_USER = """Extract information from this CV:
 

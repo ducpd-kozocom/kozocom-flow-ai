@@ -1,6 +1,6 @@
 # ============================================================
 # src/ai/pipeline/cv_pipeline.py
-# High-Performance CV Processing Pipeline
+# High-Performance CV Processing Pipeline with Batch Processing
 # ============================================================
 
 import asyncio
@@ -9,6 +9,8 @@ import re
 import logging
 from dataclasses import dataclass
 from typing import Any
+
+from src.db.models import Skill, Experience, Education, Project, Certification, RedFlag
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +27,20 @@ class ProcessingResult:
 
 
 class CVPipeline:
-    """High-performance CV processing pipeline with parallel execution."""
+    """High-performance CV processing pipeline with batch processing."""
     
     def __init__(
         self,
         pdf_extractor,
         llm_extractor,
         embedder,
-        session_factory,  # Session factory to create new sessions
-        repo_class,       # Repository class to instantiate
+        session_factory,
+        repo_class,
         vector_client,
-        max_concurrent: int = 5
+        max_concurrent: int = 5,
+        llm_batch_size: int = 3,
+        db_batch_size: int = 10,
+        vector_batch_size: int = 20
     ):
         self.pdf = pdf_extractor
         self.llm = llm_extractor
@@ -44,6 +49,9 @@ class CVPipeline:
         self.repo_class = repo_class
         self.vector = vector_client
         self.semaphore = asyncio.Semaphore(max_concurrent)
+        self.llm_batch_size = llm_batch_size
+        self.db_batch_size = db_batch_size
+        self.vector_batch_size = vector_batch_size
         self._cache: dict[str, ProcessingResult] = {}
     
     async def process_batch(
@@ -51,160 +59,385 @@ class CVPipeline:
         files: list[tuple[str, bytes]]
     ) -> list[ProcessingResult]:
         """
-        Process multiple CVs in parallel with controlled concurrency.
-        
-        Args:
-            files: List of (filename, content_bytes) tuples
-            
-        Returns:
-            List of ProcessingResult for each file
+        Process multiple CVs with optimized batch processing.
         """
-        tasks = [self._process_one(name, content) for name, content in files]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if not files:
+            return []
         
-        # Convert exceptions to ProcessingResult
-        final_results = []
-        for i, result in enumerate(results):
+        # Step 1: Parse all PDFs in parallel
+        parse_tasks = [self._parse_pdf(name, content) for name, content in files]
+        parse_results = await asyncio.gather(*parse_tasks, return_exceptions=True)
+        
+        valid_docs = []
+        results = []
+        
+        for i, result in enumerate(parse_results):
+            filename = files[i][0]
             if isinstance(result, Exception):
-                final_results.append(ProcessingResult(
-                    filename=files[i][0],
-                    candidate_id=0,
-                    extracted={},
-                    vector_id=None,
-                    success=False,
-                    error=str(result)
+                results.append(ProcessingResult(
+                    filename=filename, candidate_id=0, extracted={},
+                    vector_id=None, success=False, error=str(result)
+                ))
+            elif result is None:
+                results.append(ProcessingResult(
+                    filename=filename, candidate_id=0, extracted={},
+                    vector_id=None, success=False, error="Empty or invalid PDF"
                 ))
             else:
-                final_results.append(result)
+                valid_docs.append((filename, result))
         
-        return final_results
+        if not valid_docs:
+            return results
+        
+        # Step 2: Extract with LLM in batches
+        extracted_data = await self._batch_llm_extract(valid_docs)
+        
+        # Step 3: Validate extracted data - reject invalid CVs
+        validated_data = []
+        for filename, raw_text, extracted in extracted_data:
+            validation_error = self._validate_extraction(extracted, filename)
+            if validation_error:
+                results.append(ProcessingResult(
+                    filename=filename, candidate_id=0, extracted=extracted,
+                    vector_id=None, success=False, error=validation_error
+                ))
+            else:
+                validated_data.append((filename, raw_text, extracted))
+        
+        if not validated_data:
+            return results
+        
+        # Step 4: Bulk insert to database (candidate + related tables)
+        candidates = await self._batch_db_insert(validated_data)
+        
+        # Step 5: Batch embed and store vectors
+        await self._batch_embed_store(candidates)
+
+        
+        # Build final results
+        for filename, candidate, extracted in candidates:
+            results.append(ProcessingResult(
+                filename=filename,
+                candidate_id=candidate.id if candidate else 0,
+                extracted=extracted,
+                vector_id=f"candidate_{candidate.id}" if candidate else None,
+                success=candidate is not None
+            ))
+        
+        return results
     
-    async def _process_one(self, filename: str, content: bytes) -> ProcessingResult:
-        """Process single CV with semaphore limit."""
+    async def _parse_pdf(self, filename: str, content: bytes) -> str | None:
+        """Parse PDF and clean text."""
         async with self.semaphore:
             try:
-                # 1. Parse PDF
                 raw_text = self.pdf.extract_text(content)
                 if not raw_text or len(raw_text) < 50:
-                    raise ValueError("Empty or invalid PDF")
-                
-                # 2. Clean text
-                clean_text = self._clean_text(raw_text)
-                
-                # 3. Check cache
-                text_hash = self._hash(clean_text)
-                if text_hash in self._cache:
-                    return self._cache[text_hash]
-                
-                # 4. Extract with LLM (truncate to avoid token limit)
-                # 50000 chars ≈ 12500 tokens, safe for most LLMs
-                MAX_LLM_TEXT = 50000
-                llm_text = clean_text[:MAX_LLM_TEXT] if len(clean_text) > MAX_LLM_TEXT else clean_text
-                extracted = await self.llm.extract(llm_text)
-                
-                # 5. Get candidate name
-                name = extracted.get("name") or self._extract_name_fallback(clean_text, filename)
-                
-                # 6. Save to DB (create new session for each document to avoid conflicts)
-                async with self.session_factory() as session:
-                    repo = self.repo_class(session)
-                    candidate = await repo.create({
-                        "name": name,
-                        "email": extracted.get("email"),
-                        "phone": extracted.get("phone"),
-                        "current_role": extracted.get("current_role"),
-                        "years_experience": extracted.get("years_experience"),
-                        "skills": extracted.get("skills", []),
-                        "education": extracted.get("education"),
-                        "work_history": extracted.get("work_history", []),
-                        "raw_cv_text": raw_text,
-                        "summary": extracted.get("summary"),
-                    })
-                    await session.commit()
-                
-                # 7. Embed (use structured data for better semantic search)
-                embed_text = self._prepare_embed_text(extracted)
-                vector_id = await self._embed_and_store(candidate.id, embed_text, extracted)
-                
-                result = ProcessingResult(
-                    filename=filename,
-                    candidate_id=candidate.id,
-                    extracted=extracted,
-                    vector_id=vector_id,
-                    success=True
-                )
-                self._cache[text_hash] = result
-                return result
-                
+                    return None
+                return self._clean_text(raw_text)
             except Exception as e:
-                logger.warning(f"Error processing {filename}: {str(e)}")
-                return ProcessingResult(
-                    filename=filename,
-                    candidate_id=0,
-                    extracted={},
-                    vector_id=None,
-                    success=False,
-                    error=str(e)
-                )
+                logger.warning(f"PDF parse error for {filename}: {e}")
+                return None
+    
+    async def _batch_llm_extract(
+        self, 
+        docs: list[tuple[str, str]]
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """Extract data from multiple CVs using LLM in batches."""
+        results = []
+        
+        for i in range(0, len(docs), self.llm_batch_size):
+            batch = docs[i:i + self.llm_batch_size]
+            tasks = [self._extract_one(filename, text) for filename, text in batch]
+            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            for j, result in enumerate(batch_results):
+                filename, text = batch[j]
+                if isinstance(result, Exception):
+                    logger.warning(f"LLM extract error for {filename}: {result}")
+                    extracted = self._get_fallback_extraction(text, filename)
+                else:
+                    extracted = result
+                results.append((filename, text, extracted))
+        
+        return results
+    
+    async def _extract_one(self, filename: str, text: str) -> dict[str, Any]:
+        """Extract data from a single CV."""
+        text_hash = self._hash(text)
+        if text_hash in self._cache:
+            return self._cache[text_hash].extracted
+        
+        MAX_LLM_TEXT = 50000
+        llm_text = text[:MAX_LLM_TEXT] if len(text) > MAX_LLM_TEXT else text
+        return await self.llm.extract(llm_text)
+    
+    async def _batch_db_insert(
+        self, 
+        extracted_data: list[tuple[str, str, dict[str, Any]]]
+    ) -> list[tuple[str, Any, dict[str, Any]]]:
+        """Bulk insert candidates and related records to normalized tables."""
+        results = []
+        
+        for i in range(0, len(extracted_data), self.db_batch_size):
+            batch = extracted_data[i:i + self.db_batch_size]
+            
+            async with self.session_factory() as session:
+                repo = self.repo_class(session)
+                
+                for filename, raw_text, extracted in batch:
+                    try:
+                        profile = extracted.get("profile", {})
+                        name = profile.get("name") or self._extract_name_fallback(raw_text, filename)
+                        
+                        # Create candidate with core profile data
+                        candidate = await repo.create({
+                            "name": name,
+                            "email": profile.get("email"),
+                            "phone": profile.get("phone"),
+                            "location": profile.get("location"),
+                            "social_links": profile.get("social_links"),
+                            "current_role": profile.get("current_role"),
+                            "seniority_level": profile.get("seniority_level"),
+                            "years_experience": profile.get("years_experience"),
+                            "summary": profile.get("summary"),
+                            "spoken_languages": profile.get("spoken_languages"),
+                            "availability": profile.get("availability"),
+                            "risk_summary": extracted.get("risk_summary"),
+                            "raw_cv_text": raw_text,
+                        })
+                        await session.flush()  # Get candidate.id
+                        
+                        # Insert skills
+                        for skill in extracted.get("skills", []):
+                            if isinstance(skill, dict):
+                                session.add(Skill(
+                                    candidate_id=candidate.id,
+                                    category=skill.get("category", "tool"),
+                                    name=skill.get("name", "Unknown"),
+                                    proficiency=skill.get("proficiency")
+                                ))
+                        
+                        # Insert experiences
+                        for exp in extracted.get("experiences", []):
+                            session.add(Experience(
+                                candidate_id=candidate.id,
+                                company=exp.get("company"),
+                                role=exp.get("role"),
+                                start_date=exp.get("start_date"),
+                                end_date=exp.get("end_date"),
+                                duration_months=exp.get("duration_months"),
+                                technologies=exp.get("technologies", []),
+                                achievements=exp.get("achievements", [])
+                            ))
+                        
+                        # Insert education
+                        for edu in extracted.get("education", []):
+                            session.add(Education(
+                                candidate_id=candidate.id,
+                                degree=edu.get("degree"),
+                                field=edu.get("field"),
+                                institution=edu.get("institution"),
+                                graduation_year=edu.get("graduation_year")
+                            ))
+                        
+                        # Insert projects
+                        for proj in extracted.get("projects", []):
+                            session.add(Project(
+                                candidate_id=candidate.id,
+                                name=proj.get("name"),
+                                description=proj.get("description"),
+                                technologies=proj.get("technologies", []),
+                                role=proj.get("role"),
+                                outcome=proj.get("outcome")
+                            ))
+                        
+                        # Insert certifications
+                        for cert in extracted.get("certifications", []):
+                            if isinstance(cert, dict):
+                                session.add(Certification(
+                                    candidate_id=candidate.id,
+                                    name=cert.get("name", "Unknown"),
+                                    issuer=cert.get("issuer"),
+                                    year=cert.get("year")
+                                ))
+                            elif isinstance(cert, str):
+                                session.add(Certification(
+                                    candidate_id=candidate.id,
+                                    name=cert
+                                ))
+                        
+                        # Insert red flags
+                        for flag in extracted.get("red_flags", []):
+                            session.add(RedFlag(
+                                candidate_id=candidate.id,
+                                type=flag.get("type", "unknown"),
+                                severity=flag.get("severity", "low"),
+                                evidence=flag.get("evidence")
+                            ))
+                        
+                        results.append((filename, candidate, extracted))
+                        
+                    except Exception as e:
+                        logger.warning(f"DB insert error for {filename}: {e}")
+                        results.append((filename, None, extracted))
+                
+                await session.commit()
+        
+        return results
+    
+    async def _batch_embed_store(
+        self, 
+        candidates: list[tuple[str, Any, dict[str, Any]]]
+    ) -> None:
+        """Batch create embeddings and store in vector DB."""
+        valid = [(f, c, e) for f, c, e in candidates if c is not None]
+        if not valid:
+            return
+        
+        for i in range(0, len(valid), self.vector_batch_size):
+            batch = valid[i:i + self.vector_batch_size]
+            embed_texts = [self._prepare_embed_text(e) for _, _, e in batch]
+            
+            try:
+                embeddings = await self.embedder.embed_batch(embed_texts)
+            except Exception:
+                embeddings = []
+                for text in embed_texts:
+                    try:
+                        emb = await self.embedder.embed_text(text)
+                        embeddings.append(emb)
+                    except Exception:
+                        embeddings.append(None)
+            
+            vectors = []
+            for j, (_, candidate, extracted) in enumerate(batch):
+                if j < len(embeddings) and embeddings[j] is not None:
+                    vectors.append({
+                        "id": f"candidate_{candidate.id}",
+                        "values": embeddings[j],
+                        "metadata": {
+                            "candidate_id": candidate.id,
+                            "name": extracted.get("profile", {}).get("name"),
+                            "skills": self._flatten_skills(extracted.get("skills", []))[:10],
+                            "current_role": extracted.get("profile", {}).get("current_role"),
+                        }
+                    })
+            
+            if vectors:
+                try:
+                    self.vector.upsert(vectors)
+                except Exception as e:
+                    logger.warning(f"Vector upsert error: {e}")
+    
+    def _flatten_skills(self, skills: list | dict) -> list[str]:
+        """Flatten skills to a list of names."""
+        if isinstance(skills, dict):
+            # Old format with categories
+            flat = []
+            for category in skills.values():
+                if isinstance(category, list):
+                    flat.extend(category)
+            return flat
+        if isinstance(skills, list):
+            # New format - array of objects
+            return [s.get("name") if isinstance(s, dict) else s for s in skills]
+        return []
+    
+    def _prepare_embed_text(self, extracted: dict) -> str:
+        """Create optimized text for embedding."""
+        parts = []
+        profile = extracted.get("profile", {})
+        
+        if profile.get("name"):
+            parts.append(f"Name: {profile['name']}")
+        if profile.get("current_role"):
+            parts.append(f"Role: {profile['current_role']}")
+        if profile.get("seniority_level"):
+            parts.append(f"Level: {profile['seniority_level']}")
+        
+        skills = self._flatten_skills(extracted.get("skills", []))
+        if skills:
+            parts.append(f"Skills: {', '.join(skills[:10])}")
+        
+        if profile.get("summary"):
+            parts.append(profile["summary"])
+        if profile.get("years_experience"):
+            parts.append(f"Experience: {profile['years_experience']} years")
+        
+        return " | ".join(parts) if parts else "Unknown candidate"
+    
+    def _get_fallback_extraction(self, text: str, filename: str) -> dict[str, Any]:
+        """Generate fallback extraction when LLM fails."""
+        return {
+            "profile": {
+                "name": self._extract_name_fallback(text, filename),
+                "email": None,
+                "phone": None,
+                "location": None,
+                "social_links": {},
+                "current_role": None,
+                "years_experience": None,
+                "summary": None
+            },
+            "skills": [],
+            "experiences": [],
+            "education": [],
+            "certifications": [],
+            "projects": [],
+            "red_flags": []
+        }
+    
+    def _validate_extraction(self, extracted: dict[str, Any], filename: str) -> str | None:
+        """
+        Validate extracted CV data. Returns error message if invalid, None if valid.
+        
+        Validation Rules:
+        - Must have a valid name (not "Unknown", not empty)
+        - Must have at least some content (skills OR experience OR education)
+        """
+        profile = extracted.get("profile", {})
+        
+        # Check for valid name
+        name = profile.get("name")
+        if not name:
+            return "Missing candidate name"
+        
+        # Reject generic/fallback names
+        invalid_names = ["unknown", "n/a", "na", "none", "null", ""]
+        if name.lower().strip() in invalid_names:
+            return f"Invalid candidate name: '{name}'"
+        
+        # Name should be at least 2 characters
+        if len(name.strip()) < 2:
+            return f"Name too short: '{name}'"
+        
+        # Check for at least some meaningful content
+        skills = extracted.get("skills", [])
+        experiences = extracted.get("experiences", [])
+        education = extracted.get("education", [])
+        projects = extracted.get("projects", [])
+        
+        has_skills = len(skills) > 0
+        has_experience = len(experiences) > 0
+        has_education = len(education) > 0
+        has_projects = len(projects) > 0
+        
+        if not any([has_skills, has_experience, has_education, has_projects]):
+            return "CV has no extractable content (no skills, experience, education, or projects)"
+        
+        # All validations passed
+        logger.info(f"CV validation passed for {filename}: name='{name}', "
+                   f"skills={len(skills)}, exp={len(experiences)}, edu={len(education)}")
+        return None
     
     def _clean_text(self, text: str) -> str:
-        """Clean and normalize text before LLM processing."""
-        # Remove excessive whitespace
+        """Clean and normalize text."""
         text = re.sub(r'\s+', ' ', text)
-        # Remove special characters but keep essential punctuation
         text = re.sub(r'[^\w\s@.,:;()\-/+]', '', text)
         return text.strip()
     
-    def _prepare_embed_text(self, extracted: dict) -> str:
-        """
-        Create optimized text for embedding.
-        Uses structured data instead of raw text for better semantic search.
-        """
-        parts = []
-        if extracted.get("name"):
-            parts.append(f"Name: {extracted['name']}")
-        if extracted.get("current_role"):
-            parts.append(f"Role: {extracted['current_role']}")
-        if extracted.get("skills"):
-            skills = extracted["skills"][:10]  # Top 10 skills
-            parts.append(f"Skills: {', '.join(skills)}")
-        if extracted.get("summary"):
-            parts.append(extracted["summary"])
-        if extracted.get("years_experience"):
-            parts.append(f"Experience: {extracted['years_experience']} years")
-        return " | ".join(parts)
-    
-    async def _embed_and_store(
-        self, 
-        candidate_id: int, 
-        text: str,
-        metadata: dict
-    ) -> str | None:
-        """Create embedding and store in vector DB."""
-        if not text:
-            return None
-        
-        try:
-            embedding = await self.embedder.embed_text(text)
-            vector_id = f"candidate_{candidate_id}"
-            
-            success = self.vector.upsert([{
-                "id": vector_id,
-                "values": embedding,
-                "metadata": {
-                    "candidate_id": candidate_id,
-                    "name": metadata.get("name"),
-                    "skills": metadata.get("skills", [])[:5],
-                    "current_role": metadata.get("current_role"),
-                }
-            }])
-            
-            return vector_id if success else None
-        except Exception:
-            return None
-    
     def _extract_name_fallback(self, text: str, filename: str) -> str:
-        """Fallback name extraction from text or filename."""
+        """Fallback name extraction."""
         lines = text.strip().split('\n')
         for line in lines[:5]:
             line = line.strip()

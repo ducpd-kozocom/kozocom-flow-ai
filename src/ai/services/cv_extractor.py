@@ -26,7 +26,7 @@ class CVExtractor:
             cv_text: Raw CV/resume text
         
         Returns:
-            Dictionary with extracted fields
+            Dictionary with extracted fields matching normalized schema
         """
         system_prompt, user_prompt = get_cv_extraction_prompt(cv_text)
 
@@ -69,15 +69,42 @@ class CVExtractor:
             except json.JSONDecodeError:
                 pass
 
+        # Return fallback with normalized schema structure
         return {
-            "name": "Unknown",
-            "email": None,
+            "profile": {
+                "name": "Unknown",
+                "email": None,
+                "phone": None,
+                "location": None,
+                "social_links": {
+                    "linkedin": None,
+                    "github": None,
+                    "portfolio": None,
+                    "other": []
+                },
+                "current_role": None,
+                "seniority_level": "unknown",
+                "years_experience": None,
+                "summary": None,
+                "spoken_languages": [],
+                "availability": None
+            },
             "skills": [],
-            "years_experience": None,
-            "current_role": None,
+            "experiences": [],
+            "education": [],
+            "certifications": [],
+            "projects": [],
+            "red_flags": [],
+            "risk_summary": None
         }
 
     async def extract_skills(self, cv_text: str) -> list[str]:
-        """Extract only skills from CV."""
+        """Extract only skills from CV as flat list."""
         result = await self.extract(cv_text)
-        return result.get("skills", [])
+        skills = result.get("skills", [])
+        
+        # Handle array of skill objects
+        if skills and isinstance(skills[0], dict):
+            return [s.get("name", "") for s in skills if s.get("name")]
+        
+        return skills
