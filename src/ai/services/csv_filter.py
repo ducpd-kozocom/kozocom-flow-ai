@@ -58,30 +58,10 @@ class CSVFilterService:
                     job_title
                 )
             
-            # Score the candidate
+            # Score the candidate (includes domain detection and red flag checks)
             breakdown = self.scoring_engine.score_candidate(
                 candidate, job_requirements, role_similarity
             )
-            
-            # Apply additional red flag checks
-            self.scoring_engine.detect_skill_mismatch(
-                candidate, job_requirements, breakdown
-            )
-            self.scoring_engine.detect_overqualification(
-                candidate, job_requirements, breakdown
-            )
-            
-            # Recalculate final score after additional penalties
-            breakdown.red_flag_penalty = sum(
-                rf.get("penalty", 0) for rf in breakdown.red_flags
-            )
-            weighted_score = (
-                breakdown.skill_match_score * self.scoring_engine.weights.skill_match +
-                breakdown.experience_score * self.scoring_engine.weights.experience_relevance +
-                breakdown.role_similarity_score * self.scoring_engine.weights.role_similarity +
-                breakdown.stability_score * self.scoring_engine.weights.stability_signals
-            )
-            breakdown.final_score = max(0, min(100, weighted_score - breakdown.red_flag_penalty))
             
             # Skip if below threshold
             if breakdown.final_score < min_score:
@@ -208,27 +188,9 @@ class CSVFilterService:
         job_requirements: dict[str, Any]
     ) -> ScoreBreakdown:
         """Score a single candidate without async operations."""
+        # Score includes all checks and penalty calculations internally
         breakdown = self.scoring_engine.score_candidate(
             candidate, job_requirements, role_similarity_score=0.5
         )
-        
-        self.scoring_engine.detect_skill_mismatch(
-            candidate, job_requirements, breakdown
-        )
-        self.scoring_engine.detect_overqualification(
-            candidate, job_requirements, breakdown
-        )
-        
-        # Recalculate final score
-        breakdown.red_flag_penalty = sum(
-            rf.get("penalty", 0) for rf in breakdown.red_flags
-        )
-        weighted_score = (
-            breakdown.skill_match_score * self.scoring_engine.weights.skill_match +
-            breakdown.experience_score * self.scoring_engine.weights.experience_relevance +
-            breakdown.role_similarity_score * self.scoring_engine.weights.role_similarity +
-            breakdown.stability_score * self.scoring_engine.weights.stability_signals
-        )
-        breakdown.final_score = max(0, min(100, weighted_score - breakdown.red_flag_penalty))
         
         return breakdown
