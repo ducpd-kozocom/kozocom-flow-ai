@@ -33,6 +33,7 @@ dependencies = [
     "pypdf>=4.0.0", # PDF text extraction
     "pinecone>=8.0.0",
     "google-genai>=1.57.0",
+    "greenlet>=3.3.0",
 ]
 
 [project.optional-dependencies]

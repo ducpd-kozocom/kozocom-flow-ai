@@ -7,6 +7,11 @@ from .education import Education
 from .project import Project
 from .certification import Certification
 from .red_flag import RedFlag
+from .repository import Repository
+from .pr_review import PRReview
+from .breaking_change import BreakingChange
+from .affected_caller import AffectedCaller
+from .review_comment import ReviewComment
 
 __all__ = [
     "Candidate", 
@@ -16,5 +21,10 @@ __all__ = [
     "Education",
     "Project",
     "Certification",
-    "RedFlag"
+    "RedFlag",
+    "Repository",
+    "PRReview",
+    "BreakingChange",
+    "AffectedCaller",
+    "ReviewComment",
 ]

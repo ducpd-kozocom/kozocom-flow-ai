@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.db.connection import init_db, close_db
-from src.api.routes import cv_router, jobs_router, chat_router
+from src.api.routes import cv_router, jobs_router, chat_router, reviews_router, repositories_router
 
 
 @asynccontextmanager
@@ -45,4 +45,6 @@ app.add_middleware(
 app.include_router(cv_router, prefix="/api/v1")
 app.include_router(jobs_router, prefix="/api/v1")
 app.include_router(chat_router, prefix="/api/v1")
+app.include_router(reviews_router, prefix="/api/v1")
+app.include_router(repositories_router, prefix="/api/v1")
 
