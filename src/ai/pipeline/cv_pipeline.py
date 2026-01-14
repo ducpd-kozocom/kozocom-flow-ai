@@ -66,10 +66,8 @@ class CVPipeline:
             return []
         
         # Step 1: Parse all PDFs in parallel
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Parsing PDFs...')
         parse_tasks = [self._parse_pdf(name, content) for name, content in files]
         parse_results = await asyncio.gather(*parse_tasks, return_exceptions=True)
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] PDFs parsed.')
         
         valid_docs = []
         results = []
@@ -91,13 +89,10 @@ class CVPipeline:
         if not valid_docs:
             return results
         
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracting data with LLM...')
         # Step 2: Extract with LLM in batches
         extracted_data = await self._batch_llm_extract(valid_docs)
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracted data extracted.')
         
         # Step 3: Validate extracted data - reject invalid CVs
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validating extracted data...')
         validated_data = []
         for filename, raw_text, extracted in extracted_data:
             validation_error = self._validate_extraction(extracted, filename)
@@ -108,22 +103,15 @@ class CVPipeline:
                 ))
             else:
                 validated_data.append((filename, raw_text, extracted))
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validated data validated.')
         
         if not validated_data:
             return results
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Error data: {len(results)}')
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Error data: {results}')
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validated data: {len(validated_data)}')
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Inserting data to database...')
+        
         # Step 4: Bulk insert to database (candidate + related tables)
         candidates = await self._batch_db_insert(validated_data)
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Data inserted to database.')
         
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Embedding data...')
         # Step 5: Batch embed and store vectors
         await self._batch_embed_store(candidates)
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Data embedded.')
         
         # Build final results
         for filename, candidate, extracted in candidates:
@@ -139,7 +127,6 @@ class CVPipeline:
     
     async def _parse_pdf(self, filename: str, content: bytes) -> str | None:
         """Parse PDF and clean text."""
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Parsing PDF: {filename}')
         async with self.semaphore:
             try:
                 raw_text = self.pdf.extract_text(content)
@@ -184,7 +171,6 @@ class CVPipeline:
     async def _extract_one(self, filename: str, text: str) -> dict[str, Any]:
         """Extract data from a single CV."""
         text_hash = self._hash(text)
-        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracting data with LLM: {filename}')
         if text_hash in self._cache:
             return self._cache[text_hash].extracted
         

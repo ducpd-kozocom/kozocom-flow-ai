@@ -151,8 +151,42 @@ CODE_REVIEW_TEST_CASES = [
     ),
 ]
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Test Cases - Cross-Feature (Code Review + CV)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+CROSS_FEATURE_TEST_CASES = [
+    ChatTestCase(
+        question="Do we have the right skills to fix our current technical debt?",
+        expected_answer="Based on the skills gap analysis, your team covers 80% of the required skills. Skills needed: Python, JavaScript, SQL, Docker. Skills available: Python (3 candidates), JavaScript (2 candidates), SQL (4 candidates). Gap identified: Docker - consider hiring or training for this skill.",
+        contexts=[
+            "analyze_skills_gap returned: {'summary': {'total_candidates': 15, 'total_prs_reviewed': 25, 'critical_issues': 5, 'warning_issues': 12, 'skills_needed': 5, 'skills_covered': 4, 'skills_gaps': 1, 'coverage_percentage': 80.0}, 'technical_debt': {'critical_count': 5, 'warning_count': 12, 'critical_issues': [{'file': 'src/api/main.py', 'issue': 'deprecated API usage', 'recommendation': 'update to Python 3.11 async patterns'}]}, 'skills_analysis': {'required_skills': ['python', 'javascript', 'sql', 'docker', 'api'], 'skills_matched': [{'skill': 'python', 'candidates': [{'id': 1, 'name': 'John Doe'}], 'total_candidates': 3}, {'skill': 'javascript', 'candidates': [{'id': 2, 'name': 'Jane Smith'}], 'total_candidates': 2}], 'skills_gaps': ['docker']}, 'recommendation': 'Skills gap identified in: docker. Consider hiring or training for these skills to address 5 critical issues.'}"
+        ],
+        category="cross_feature",
+    ),
+    ChatTestCase(
+        question="Can our team handle the breaking changes in the codebase?",
+        expected_answer="The team has strong coverage in Python and JavaScript but lacks Docker expertise needed for 2 critical breaking changes.",
+        contexts=[
+            "execute_code_review_sql returned: {'columns': ['file_path', 'severity', 'recommendation'], 'rows': [['Dockerfile', 'critical', 'Update base image'], ['src/api/routes.py', 'warning', 'Fix deprecated endpoint']], 'row_count': 2}",
+            "get_top_skills returned: {'skills': [{'skill': 'python', 'count': 8}, {'skill': 'javascript', 'count': 6}, {'skill': 'sql', 'count': 5}]}"
+        ],
+        category="cross_feature",
+    ),
+    ChatTestCase(
+        question="Who can fix the critical issues in our codebase?",
+        expected_answer="For the Python-related critical issues, John Doe and Jane Smith have the required skills. For Docker issues, we need to hire or train someone.",
+        contexts=[
+            "execute_code_review_sql returned: {'columns': ['file_path', 'entity_name', 'recommendation'], 'rows': [['src/api/main.py', 'async_handler', 'Update async patterns'], ['Dockerfile', 'build_stage', 'Fix multi-stage build']], 'row_count': 2}",
+            "get_all_candidates returned: {'candidates': [{'id': 1, 'name': 'John Doe', 'role': 'Backend Developer', 'skills': ['Python', 'FastAPI', 'SQL']}, {'id': 2, 'name': 'Jane Smith', 'role': 'Full Stack Developer', 'skills': ['Python', 'React', 'JavaScript']}], 'count': 2}"
+        ],
+        category="cross_feature",
+    ),
+]
+
 # Combined test cases
-ALL_TEST_CASES = CANDIDATE_TEST_CASES + CODE_REVIEW_TEST_CASES
+ALL_TEST_CASES = CANDIDATE_TEST_CASES + CODE_REVIEW_TEST_CASES + CROSS_FEATURE_TEST_CASES
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -315,6 +349,40 @@ async def test_code_review_critical_issues():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Pytest Tests - Cross-Feature (Code Review + CV)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_skills_gap_analysis():
+    """Test that chat correctly analyzes skills gap for technical debt."""
+    tc = CROSS_FEATURE_TEST_CASES[0]
+    answer, _ = await mock_chat_query(tc.question, tc.contexts)
+    # Should mention coverage percentage or skills analysis
+    assert any(word in answer.lower() for word in ["80%", "coverage", "skills", "gap", "docker"]), \
+        f"Answer should discuss skills coverage. Got: {answer}"
+
+
+@pytest.mark.asyncio
+async def test_breaking_changes_team_capability():
+    """Test that chat correctly analyzes team capability for breaking changes."""
+    tc = CROSS_FEATURE_TEST_CASES[1]
+    answer, _ = await mock_chat_query(tc.question, tc.contexts)
+    # Should mention team skills vs breaking changes
+    assert any(word in answer.lower() for word in ["python", "javascript", "docker", "team"]), \
+        f"Answer should analyze team capability. Got: {answer}"
+
+
+@pytest.mark.asyncio
+async def test_match_candidates_to_issues():
+    """Test that chat correctly matches candidates to critical issues."""
+    tc = CROSS_FEATURE_TEST_CASES[2]
+    answer, _ = await mock_chat_query(tc.question, tc.contexts)
+    # Should mention specific candidates
+    assert any(name in answer for name in ["John", "Jane"]), \
+        f"Answer should mention candidate names. Got: {answer}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Full RAGAS Evaluation Test
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -390,6 +458,12 @@ if __name__ == "__main__":
         
         print("\n--- Code Review Questions ---")
         for tc in CODE_REVIEW_TEST_CASES:
+            print(f"\nQ: {tc.question}")
+            answer, _ = await mock_chat_query(tc.question, tc.contexts)
+            print(f"A: {answer}")
+        
+        print("\n--- Cross-Feature Questions (Code Review + CV) ---")
+        for tc in CROSS_FEATURE_TEST_CASES:
             print(f"\nQ: {tc.question}")
             answer, _ = await mock_chat_query(tc.question, tc.contexts)
             print(f"A: {answer}")

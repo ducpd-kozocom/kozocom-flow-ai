@@ -32,6 +32,7 @@ CODE REVIEW DATABASE SCHEMA (for execute_code_review_sql):
 - review_comments: id, review_id, file_path, severity, message
 
 Based on the user's question, decide which tools to call.
+You can call MULTIPLE TOOLS when needed to answer complex questions.
 You MUST respond with ONLY a valid JSON object, no other text:
 
 {{"tools": [{{"name": "tool_name", "args": {{}}}}], "thought": "reason"}}
@@ -41,6 +42,12 @@ Examples:
 - "find John" → {{"tools": [{{"name": "search_by_name", "args": {{"name": "John"}}}}], "thought": "name search"}}
 - "how many code reviews this month?" → {{"tools": [{{"name": "execute_code_review_sql", "args": {{"query": "SELECT COUNT(*) as count FROM pr_reviews WHERE created_at >= DATE_TRUNC('month', NOW())"}}}}], "thought": "SQL query for reviews"}}
 - "top authors with most issues?" → {{"tools": [{{"name": "execute_code_review_sql", "args": {{"query": "SELECT pr_author, SUM(count_critical + count_warning) as total_issues FROM pr_reviews GROUP BY pr_author ORDER BY total_issues DESC LIMIT 10"}}}}], "thought": "SQL for author stats"}}
+
+CROSS-FEATURE QUERIES (combining code review + CV data):
+- "Do we have the right skills to fix our technical debt?" → {{"tools": [{{"name": "analyze_skills_gap", "args": {{}}}}], "thought": "analyze skills vs technical debt"}}
+- "Can our team handle the breaking changes?" → {{"tools": [{{"name": "execute_code_review_sql", "args": {{"query": "SELECT DISTINCT file_path, severity, recommendation FROM breaking_changes ORDER BY severity DESC LIMIT 20"}}}}, {{"name": "get_top_skills", "args": {{"limit": 20}}}}], "thought": "get breaking changes and team skills to compare"}}
+- "Who can fix the critical issues in our codebase?" → {{"tools": [{{"name": "execute_code_review_sql", "args": {{"query": "SELECT file_path, entity_name, recommendation FROM breaking_changes WHERE severity = 'critical' LIMIT 10"}}}}, {{"name": "get_all_candidates", "args": {{"limit": 50}}}}], "thought": "get critical issues and candidates to match skills"}}
+- "Skills needed vs skills we have" → {{"tools": [{{"name": "analyze_skills_gap", "args": {{}}}}], "thought": "comprehensive skills gap analysis"}}
 
 IMPORTANT: Return ONLY the JSON object, no markdown, no explanation."""),
     ("human", "{query}"),
@@ -56,7 +63,10 @@ Rules:
 1. Use exact numbers from the data
 2. Mention specific names when relevant  
 3. If data is insufficient, say so
-4. Be concise but helpful"""),
+4. Be concise but helpful
+5. For cross-feature questions (code review + CV), synthesize insights from both data sources
+6. When analyzing skills gaps, clearly state: skills needed, skills available, and gaps
+7. Provide actionable recommendations when appropriate"""),
     ("human", "{query}"),
 ])
 
@@ -151,7 +161,16 @@ async def execute_node(state: ChatState, tools: list[StructuredTool]) -> dict[st
         try:
             data = await tool.ainvoke(args)
             results.append(ToolResult(tool=name, data=data))
-            sources.append("Vector DB" if "semantic" in name else "Candidate DB")
+            # Track data source
+            if "semantic" in name:
+                sources.append("Vector DB")
+            elif "code_review" in name or "sql" in name:
+                sources.append("Code Review DB")
+            elif "skills_gap" in name:
+                sources.append("Code Review DB")
+                sources.append("Candidate DB")
+            else:
+                sources.append("Candidate DB")
             logger.info(f"execute: {name} ✓")
         except Exception as e:
             results.append(ToolResult(tool=name, error=str(e)))
