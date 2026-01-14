@@ -19,10 +19,18 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
 
+    # LLM Provider: "gemini" or "ollama"
+    LLM_PROVIDER: str = "ollama"
+    
     # Gemini (for LLM and embeddings)
     GEMINI_API_KEY: str = ""
-    GEMINI_CHAT_MODEL: str = "gemini-2.0-flash"
+    GEMINI_CHAT_MODEL: str = "gemini-2.5-flash"
     GEMINI_EMBED_MODEL: str = "models/gemini-embedding-exp-03-07"
+    
+    # Ollama
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OLLAMA_CHAT_MODEL: str = "gemma3:4b"
+    OLLAMA_EMBED_MODEL: str = "llama3.1"
 
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://postgres:password@localhost:5432/kozoflow"
@@ -30,6 +38,9 @@ class Settings(BaseSettings):
     # Pinecone (optional)
     PINECONE_API_KEY: str | None = None
     PINECONE_INDEX_NAME: str = "kozoflow-cv"
+
+    # Code Review Database (for SQL query tool)
+    CODE_REVIEW_DATABASE_URL: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
