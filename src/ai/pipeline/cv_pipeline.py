@@ -3,6 +3,7 @@
 # High-Performance CV Processing Pipeline with Batch Processing
 # ============================================================
 
+from datetime import datetime
 import asyncio
 import hashlib
 import re
@@ -38,7 +39,7 @@ class CVPipeline:
         repo_class,
         vector_client,
         max_concurrent: int = 5,
-        llm_batch_size: int = 3,
+        llm_batch_size: int = 5,
         db_batch_size: int = 10,
         vector_batch_size: int = 20
     ):
@@ -65,12 +66,13 @@ class CVPipeline:
             return []
         
         # Step 1: Parse all PDFs in parallel
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Parsing PDFs...')
         parse_tasks = [self._parse_pdf(name, content) for name, content in files]
         parse_results = await asyncio.gather(*parse_tasks, return_exceptions=True)
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] PDFs parsed.')
         
         valid_docs = []
         results = []
-        
         for i, result in enumerate(parse_results):
             filename = files[i][0]
             if isinstance(result, Exception):
@@ -89,10 +91,13 @@ class CVPipeline:
         if not valid_docs:
             return results
         
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracting data with LLM...')
         # Step 2: Extract with LLM in batches
         extracted_data = await self._batch_llm_extract(valid_docs)
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracted data extracted.')
         
         # Step 3: Validate extracted data - reject invalid CVs
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validating extracted data...')
         validated_data = []
         for filename, raw_text, extracted in extracted_data:
             validation_error = self._validate_extraction(extracted, filename)
@@ -103,16 +108,22 @@ class CVPipeline:
                 ))
             else:
                 validated_data.append((filename, raw_text, extracted))
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validated data validated.')
         
         if not validated_data:
             return results
-        
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Error data: {len(results)}')
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Error data: {results}')
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Validated data: {len(validated_data)}')
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Inserting data to database...')
         # Step 4: Bulk insert to database (candidate + related tables)
         candidates = await self._batch_db_insert(validated_data)
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Data inserted to database.')
         
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Embedding data...')
         # Step 5: Batch embed and store vectors
         await self._batch_embed_store(candidates)
-
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Data embedded.')
         
         # Build final results
         for filename, candidate, extracted in candidates:
@@ -128,6 +139,7 @@ class CVPipeline:
     
     async def _parse_pdf(self, filename: str, content: bytes) -> str | None:
         """Parse PDF and clean text."""
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Parsing PDF: {filename}')
         async with self.semaphore:
             try:
                 raw_text = self.pdf.extract_text(content)
@@ -142,28 +154,37 @@ class CVPipeline:
         self, 
         docs: list[tuple[str, str]]
     ) -> list[tuple[str, str, dict[str, Any]]]:
-        """Extract data from multiple CVs using LLM in batches."""
-        results = []
+        """
+        Extract data from multiple CVs using LLM with semaphore for continuous processing.
         
-        for i in range(0, len(docs), self.llm_batch_size):
-            batch = docs[i:i + self.llm_batch_size]
-            tasks = [self._extract_one(filename, text) for filename, text in batch]
-            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
-            
-            for j, result in enumerate(batch_results):
-                filename, text = batch[j]
-                if isinstance(result, Exception):
-                    logger.warning(f"LLM extract error for {filename}: {result}")
+        Instead of waiting for entire batch to complete, this approach:
+        - Starts all tasks at once (limited by semaphore)
+        - As soon as one finishes, next one starts immediately
+        - Results in better throughput than fixed batching
+        """
+        llm_semaphore = asyncio.Semaphore(self.llm_batch_size)
+        
+        async def extract_with_limit(filename: str, text: str) -> tuple[str, str, dict[str, Any]]:
+            """Extract single CV with semaphore rate limiting."""
+            async with llm_semaphore:
+                try:
+                    extracted = await self._extract_one(filename, text)
+                    return (filename, text, extracted)
+                except Exception as e:
+                    logger.warning(f"LLM extract error for {filename}: {e}")
                     extracted = self._get_fallback_extraction(text, filename)
-                else:
-                    extracted = result
-                results.append((filename, text, extracted))
+                    return (filename, text, extracted)
         
-        return results
+        # Launch all tasks at once - semaphore controls concurrency
+        tasks = [extract_with_limit(filename, text) for filename, text in docs]
+        results = await asyncio.gather(*tasks)
+        
+        return list(results)
     
     async def _extract_one(self, filename: str, text: str) -> dict[str, Any]:
         """Extract data from a single CV."""
         text_hash = self._hash(text)
+        print(f'[DEBUG] [{datetime.now().strftime("%H:%M:%S")}] Extracting data with LLM: {filename}')
         if text_hash in self._cache:
             return self._cache[text_hash].extracted
         

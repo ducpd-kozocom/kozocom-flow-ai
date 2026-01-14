@@ -3,6 +3,7 @@
 # CV Extraction Service using LLM
 # ============================================================
 
+import asyncio
 import json
 from typing import Any
 
@@ -15,12 +16,14 @@ from src.ai.llm.prompts import get_cv_extraction_prompt
 class CVExtractor:
     """Service for extracting structured data from CV text."""
 
-    def __init__(self):
+    def __init__(self, max_retries: int = 3, initial_delay: float = 8.0):
         self.llm = get_chat_model(json_mode=True)
+        self.max_retries = max_retries
+        self.initial_delay = initial_delay
 
     async def extract(self, cv_text: str) -> dict[str, Any]:
         """
-        Extract structured data from CV text.
+        Extract structured data from CV text with retry logic for rate limits.
         
         Args:
             cv_text: Raw CV/resume text
@@ -35,12 +38,29 @@ class CVExtractor:
             HumanMessage(content=user_prompt),
         ]
 
-        try:
-            response = await self.llm.ainvoke(messages)
-            result = self._parse_response(response.content)
-            return result
-        except Exception as e:
-            raise
+        last_error = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = await self.llm.ainvoke(messages)
+                result = self._parse_response(response.content)
+                return result
+            except Exception as e:
+                last_error = e
+                error_str = str(e)
+                
+                # Check if it's a rate limit error (429)
+                if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                    if attempt < self.max_retries:
+                        # Exponential backoff: 8s, 16s, 32s
+                        delay = self.initial_delay * (2 ** attempt)
+                        await asyncio.sleep(delay)
+                        continue
+                
+                # For non-rate-limit errors, raise immediately
+                raise
+        
+        # If we exhausted all retries, raise the last error
+        raise last_error
 
     def _parse_response(self, response_text: str) -> dict[str, Any]:
         """Parse JSON from LLM response."""

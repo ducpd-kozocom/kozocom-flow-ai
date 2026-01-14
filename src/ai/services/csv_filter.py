@@ -181,16 +181,3 @@ class CSVFilterService:
             writer.writerow(row)
         
         return output.getvalue()
-    
-    def score_single_candidate(
-        self,
-        candidate: dict[str, Any],
-        job_requirements: dict[str, Any]
-    ) -> ScoreBreakdown:
-        """Score a single candidate without async operations."""
-        # Score includes all checks and penalty calculations internally
-        breakdown = self.scoring_engine.score_candidate(
-            candidate, job_requirements, role_similarity_score=0.5
-        )
-        
-        return breakdown
